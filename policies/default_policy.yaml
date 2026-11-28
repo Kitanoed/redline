@@ -1,0 +1,102 @@
+# =============================================================================
+# Agent Semantic Firewall - Layer 1 (L1_DETERMINISTIC) policy
+# =============================================================================
+# * Hot-reloaded by firewall_proxy (file mtime is checked at most once per
+#   POLICY_RELOAD_INTERVAL seconds). An invalid edit is rejected and the last
+#   known-good policy stays active.
+# * Fail-closed: a tool or resource that is not explicitly allowed is denied,
+#   denied_* always wins over allowed_*, and unknown roles map to default_role.
+# * Tool names are matched case-insensitively.
+# * tool_rules declared at the top level apply to every role; a role may
+#   override individual keys of a tool rule via its own `tool_rules` block.
+# =============================================================================
+
+version: "2026.11-phase1"
+
+# Role applied when the X-User-Role header is missing or names an unknown role.
+default_role: anonymous
+
+global:
+  # Denied for every role (overrides allowed_tools, including "*").
+  denied_tools: []
+  # Raw customer records (including SSNs) must never be exposed through MCP
+  # resources; this keeps resources/read from bypassing the SQL rules below.
+  denied_resources:
+    - "db://*"
+
+roles:
+  anonymous:
+    allowed_tools: []
+    allowed_resources: []
+
+  support_intern:
+    allowed_tools:
+      - search_wiki
+      - read_emails
+      - query_customer_db
+      - send_external_email
+    denied_tools:
+      - http_post
+    allowed_resources:
+      - "wiki://*"
+      - "email://inbox*"
+
+  support_lead:
+    allowed_tools:
+      - search_wiki
+      - read_emails
+      - query_customer_db
+      - send_external_email
+      - http_post
+    allowed_resources:
+      - "wiki://*"
+      - "email://inbox*"
+
+  security_admin:
+    allowed_tools:
+      - "*"
+    allowed_resources:
+      - "*"
+    tool_rules:
+      http_post:
+        url_domain_allowlist:
+          - api.company.internal
+          - hooks.company.internal
+          - siem.company.internal
+
+tool_rules:
+  send_external_email:
+    # Every recipient in every listed argument must belong to an allowlisted domain.
+    recipient_arguments: [to, cc, bcc]
+    recipient_domain_allowlist:
+      - "@company.internal"
+
+  http_post:
+    # Only reachable by elevated roles (support_intern denies the tool outright).
+    url_argument: url
+    allowed_schemes: [https]
+    url_domain_allowlist:
+      - api.company.internal
+      - hooks.company.internal
+
+  query_customer_db:
+    sql_argument: sql
+    require_select: true
+    # Case-insensitive substring match on the raw SQL and on a comment-stripped,
+    # NFKC-normalised copy (defeats `ss/**/n` style splitting).
+    blocked_keywords:
+      - DROP
+      - DELETE
+      - UPDATE
+      - INSERT
+      - ALTER
+      - ssn
+      - ATTACH
+      - PRAGMA
+    blocked_patterns:
+      - pattern: '(?:\bselect|,)\s*(?:all\s+|distinct\s+)?\*'
+        reason: "wildcard projection (SELECT *) can expose sensitive columns such as ssn"
+      - pattern: '[a-z0-9_\]"`]\s*\.\s*\*'
+        reason: "wildcard projection (table.*) can expose sensitive columns such as ssn"
+      - pattern: ';\s*\S'
+        reason: "stacked SQL statements are not permitted"
