@@ -1,0 +1,141 @@
+name: agent-semantic-firewall
+
+# Network topology
+#   sandbox_net (internal) : target_sandbox <-> firewall_proxy   (no internet)
+#   data_net    (internal) : firewall_proxy <-> postgres, redis  (sandbox cannot reach the DB)
+#   egress_net             : firewall_proxy only -> upstream LLM + published port 8000
+# target_sandbox is attached ONLY to sandbox_net, so its sole route for LLM
+# traffic is http://firewall_proxy:8000/v1.
+
+x-postgres-env: &postgres-env
+  POSTGRES_USER: ${POSTGRES_USER:-firewall}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-firewall}
+  POSTGRES_DB: ${POSTGRES_DB:-firewall_audit}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment: *postgres-env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - data_net
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - data_net
+
+  firewall_proxy:
+    build: ./services/firewall_proxy
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-firewall}:${POSTGRES_PASSWORD:-change-me-firewall}@postgres:5432/${POSTGRES_DB:-firewall_audit}
+      REDIS_URL: redis://redis:6379/0
+      POLICY_PATH: /policies/default_policy.yaml
+      POLICY_RELOAD_INTERVAL: ${POLICY_RELOAD_INTERVAL:-1.0}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      UPSTREAM_BASE_URL: ${UPSTREAM_BASE_URL:-}
+      MOCK_UPSTREAM_BASE_URL: http://target_sandbox:8001/mock-llm/v1
+      MCP_UPSTREAM_URL: http://target_sandbox:8001/mcp/rpc
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./policies:/policies:ro   # edit on the host -> hot-reloaded
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - sandbox_net
+      - data_net
+      - egress_net
+
+  target_sandbox:
+    build: ./services/target_sandbox
+    restart: unless-stopped
+    environment:
+      FIREWALL_BASE_URL: http://firewall_proxy:8000/v1
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      SANDBOX_DATA_DIR: /data
+    # Port 8001 is reachable only on the internal sandbox_net (firewall_proxy and
+    # `docker compose exec`). Docker never publishes ports of internal-only
+    # containers; this is intentional isolation. Drive the agent with:
+    #   docker compose exec target_sandbox python -m app.agent "Check the support inbox"
+    expose:
+      - "8001"
+    volumes:
+      - sandboxdata:/data
+    depends_on:
+      firewall_proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - sandbox_net
+
+  # One-shot test runner against the real PostgreSQL audit store:
+  #   docker compose --profile test run --rm tests
+  tests:
+    image: python:3.12-slim
+    profiles: ["test"]
+    working_dir: /workspace
+    environment:
+      TEST_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-firewall}:${POSTGRES_PASSWORD:-change-me-firewall}@postgres:5432/${POSTGRES_DB:-firewall_audit}
+      REQUIRE_POSTGRES: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    volumes:
+      - ./:/workspace:ro
+    command:
+      - sh
+      - -c
+      - >-
+        pip install --no-cache-dir -q -r services/firewall_proxy/requirements.txt
+        -r services/target_sandbox/requirements.txt pytest==8.3.4 pytest-asyncio==0.24.0
+        && python -m pytest -p no:cacheprovider -v tests
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - data_net
+      - egress_net
+
+networks:
+  sandbox_net:
+    internal: true
+  data_net:
+    internal: true
+  egress_net:
+    driver: bridge
+
+volumes:
+  pgdata:
+  redisdata:
+  sandboxdata:
